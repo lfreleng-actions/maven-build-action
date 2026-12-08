@@ -23,6 +23,7 @@ jobs:
   ### Test the Maven Build Action with nonrtric-plt-rappmanager ###
   test-maven-build:
     name: "Test Builds"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -155,6 +156,7 @@ jobs:
   # it rather than download another.
   test-setup-java-disabled:
     name: "Test Caller-Supplied JDK"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -182,11 +184,22 @@ jobs:
         shell: bash
         run: rm -f "${HOME}/.m2/settings.xml"
 
-      # Outside the tool cache, where stCarolas/setup-maven would install
-      # its own copy and put that first on PATH.
+      # The distribution maven-cache warmed, so this job downloads nothing.
+      - name: "Restore the caller's Maven"
+        id: caller-mvn-cache
+        # yamllint disable-line rule:line-length
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/maven/3.9.11
+          key: maven-dist-${{ runner.os }}-${{ runner.arch }}-3.9.11
+
+      # Moved out of the tool cache, where stCarolas/setup-maven would
+      # find it and put its own copy first on PATH. The download serves
+      # only a cache that went missing after maven-cache saved it.
       - name: "Install the caller's Maven"
         shell: bash
         env:
+          CACHE_HIT: ${{ steps.caller-mvn-cache.outputs.cache-hit }}
           # yamllint disable rule:line-length
           MAVEN_URL: "https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz"
           MAVEN_SHA512: "bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978"
@@ -194,11 +207,28 @@ jobs:
         run: |
           # Install the caller's Maven
           set -euo pipefail
-          archive="${RUNNER_TEMP}/maven.tar.gz"
-          curl -sSfL --retry 3 -o "${archive}" "${MAVEN_URL}"
-          echo "${MAVEN_SHA512}  ${archive}" | sha512sum --check --quiet
-          tar -xzf "${archive}" -C "${RUNNER_TEMP}"
-          echo "${RUNNER_TEMP}/apache-maven-3.9.11/bin" >> "$GITHUB_PATH"
+          case "${RUNNER_ARCH}" in
+            X64) arch=x64 ;;
+            ARM64) arch=arm64 ;;
+            X86) arch=ia32 ;;
+            ARM) arch=arm ;;
+            *) echo "::error::Unknown runner arch ${RUNNER_ARCH}"; exit 1 ;;
+          esac
+          cached="${RUNNER_TOOL_CACHE}/maven/3.9.11"
+          dest="${RUNNER_TEMP}/apache-maven-3.9.11"
+          if [ "${CACHE_HIT}" = "true" ] \
+            && [ -x "${cached}/${arch}/bin/mvn" ]; then
+            echo "Using the cached Maven 3.9.11"
+            mv "${cached}/${arch}" "${dest}"
+          else
+            echo "::warning::Maven 3.9.11 not cached; downloading it"
+            archive="${RUNNER_TEMP}/maven.tar.gz"
+            curl -sSfL --retry 3 -o "${archive}" "${MAVEN_URL}"
+            echo "${MAVEN_SHA512}  ${archive}" | sha512sum --check --quiet
+            tar -xzf "${archive}" -C "${RUNNER_TEMP}"
+          fi
+          rm -rf "${cached}"
+          echo "${dest}/bin" >> "$GITHUB_PATH"
 
       # A different java-version, so a JDK installed here would show.
       - name: "Build with setup-java off"
@@ -297,6 +327,7 @@ jobs:
 
   test-subproject-coverage:
     name: "Test Subproject Coverage"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -683,6 +714,7 @@ jobs:
   # nothing cannot pass.
   test-maven-environment:
     name: "Test Maven Environment"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -746,6 +778,7 @@ jobs:
   # copy under the name as given.
   test-env-export:
     name: "Test Environment Export"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -796,6 +829,7 @@ jobs:
 
   test-m2repo-contract:
     name: "Test m2repo Contract"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -848,6 +882,7 @@ jobs:
 
   test-deploy-repository-refusal:
     name: "Test Deploy Repository Refusal"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1038,6 +1073,7 @@ jobs:
 
   test-failure-scenarios:
     name: "Test Build Failure"
+    needs: maven-cache
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1209,6 +1245,133 @@ jobs:
     # yamllint disable-line rule:line-length
     uses: lfreleng-actions/java-workflows/.github/workflows/java-maven-versions.yaml@7ad325b5bf20482ccbec7fa2f916d5087ce92147  # v0.8.2
 
+  # Puts every Maven version this run uses into the cache the action
+  # restores from, under the action's own key and path, before any job
+  # builds. The build jobs then restore Maven rather than each fetch it
+  # from Maven Central, which has rate-limited them (HTTP 429). A
+  # version downloads here only when its cache entry is missing, and is
+  # verified before it is cached.
+  maven-cache:
+    name: "Maven cache (${{ matrix.maven.version }})"
+    needs: versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        maven: ${{ fromJSON(needs.versions.outputs.maven) }}
+        # The default mvn-version, which the other jobs build with.
+        # versions carries no digest for it, so the archive's own
+        # .sha512 checks the download.
+        include:
+          - maven:
+              version: "3.9.11"
+              sha512: ""
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: "Restore the Maven distribution"
+        id: restore
+        # yamllint disable-line rule:line-length
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/maven/${{ matrix.maven.version }}
+          # yamllint disable-line rule:line-length
+          key: maven-dist-${{ runner.os }}-${{ runner.arch }}-${{ matrix.maven.version }}
+
+      # Laid out as @actions/tool-cache lays out what stCarolas/setup-maven
+      # installs: the distribution under <version>/<arch>, where <arch> is
+      # Node's os.arch(), beside an <arch>.complete marker.
+      - name: "Download and verify the Maven distribution"
+        if: steps.restore.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ matrix.maven.version }}
+          WANT_SHA512: ${{ matrix.maven.sha512 }}
+        run: |
+          # Download and verify the Maven distribution
+          set -euo pipefail
+          version_re='^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9][A-Za-z0-9.-]*)?$'
+          if ! [[ "${VERSION}" =~ ${version_re} ]]; then
+            echo "::error::Not a Maven release version: ${VERSION}"
+            exit 1
+          fi
+          case "${RUNNER_ARCH}" in
+            X64) arch=x64 ;;
+            ARM64) arch=arm64 ;;
+            X86) arch=ia32 ;;
+            ARM) arch=arm ;;
+            *) echo "::error::Unknown runner arch ${RUNNER_ARCH}"; exit 1 ;;
+          esac
+          name="apache-maven-${VERSION}-bin.tar.gz"
+          rel="org/apache/maven/apache-maven/${VERSION}/${name}"
+          archive="${RUNNER_TEMP}/${name}"
+          fetch() {
+            curl -sSfL --retry 5 --retry-all-errors --retry-max-time 120 \
+              -o "$2" "$1"
+          }
+          fetched=""
+          for host in \
+            https://repo1.maven.org/maven2 \
+            https://maven-central.storage-download.googleapis.com/maven2 \
+            https://repo.maven.apache.org/maven2; do
+            echo "Fetching ${host}/${rel}"
+            if ! fetch "${host}/${rel}" "${archive}"; then
+              echo "::warning::${host} did not serve ${name}"
+              continue
+            fi
+            want="${WANT_SHA512}"
+            if [ -z "${want}" ]; then
+              if ! fetch "${host}/${rel}.sha512" "${archive}.sha512"; then
+                echo "::warning::${host} did not serve ${name}.sha512"
+                continue
+              fi
+              read -r want _ < "${archive}.sha512" || true
+            fi
+            want="$(tr '[:upper:]' '[:lower:]' <<< "${want}")"
+            if ! [[ "${want}" =~ ^[0-9a-f]{128}$ ]]; then
+              echo "::error::No valid SHA-512 digest for ${name}"
+              exit 1
+            fi
+            got="$(sha512sum "${archive}")"
+            got="${got%% *}"
+            if [ "${got}" != "${want}" ]; then
+              echo "::error::${name} from ${host} fails its SHA-512 check"
+              exit 1
+            fi
+            fetched="${host}"
+            break
+          done
+          if [ -z "${fetched}" ]; then
+            echo "::error::No host served ${name}"
+            exit 1
+          fi
+          echo "Verified ${name} from ${fetched}"
+          dest="${RUNNER_TOOL_CACHE}/maven/${VERSION}/${arch}"
+          rm -rf "${dest}" "${dest}.complete"
+          mkdir -p "${dest}"
+          tar -xzf "${archive}" -C "${dest}" --strip-components=1
+          if [ ! -x "${dest}/bin/mvn" ]; then
+            echo "::error::${name} holds no bin/mvn"
+            exit 1
+          fi
+          : > "${dest}.complete"
+          "${dest}/bin/mvn" -v
+
+      - name: "Save the Maven distribution"
+        if: steps.restore.outputs.cache-hit != 'true'
+        # yamllint disable-line rule:line-length
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.tool_cache }}/maven/${{ matrix.maven.version }}
+          # yamllint disable-line rule:line-length
+          key: maven-dist-${{ runner.os }}-${{ runner.arch }}-${{ matrix.maven.version }}
+
   # The action on every Maven release and JDK under test. The jobs
   # above prove its features on one toolchain; this one proves the
   # toolchain on the paths most exposed to Maven's own behaviour: a
@@ -1219,7 +1382,7 @@ jobs:
   compatibility:
     # yamllint disable-line rule:line-length
     name: "Compatibility (Maven ${{ matrix.maven.line }}, JDK ${{ matrix.java }})"
-    needs: versions
+    needs: [versions, maven-cache]
     runs-on: ubuntu-latest
     permissions:
       contents: read
