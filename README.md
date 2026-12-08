@@ -502,7 +502,8 @@ This action performs the following steps:
    using `actions/setup-java`; skipped when `setup-java` is `false`, which
    leaves the caller's own JDK in place
 2. **Setup Maven**: Installs the specified Maven version using
-   `stCarolas/setup-maven`, unless `mvn` on `PATH` already reports it, and
+   `stCarolas/setup-maven`, unless `mvn` on `PATH` already reports it,
+   restoring it from the Actions cache when present (see below), and
    writes `~/.m2/settings.xml` with a `github` server for GitHub Packages
    using `s4u/maven-settings-action`, which removes the file again when the
    job ends
@@ -529,6 +530,20 @@ This action performs the following steps:
 
 The action uses pinned SHA versions for all external actions to ensure security
 and reproducibility.
+
+When it has to install Maven, the action caches the distribution once per
+version, OS and architecture under the key
+`maven-dist-<os>-<arch>-<version>` (for example
+`maven-dist-Linux-X64-3.9.11`), restoring it into the runner tool cache
+before `stCarolas/setup-maven` runs, so a cache hit downloads nothing from
+Maven Central. A caller can warm that cache in a job its build jobs depend
+on, as the `maven-cache` job in this repository's
+`.github/workflows/testing.yaml` does. GitHub scopes caches by ref: a cache
+saved on a pull request's ref is readable from that ref alone, while the
+default branch's caches are readable from every ref, so a pull request
+cannot plant a distribution that the default branch then restores. The
+action rejects an `mvn-version` that is not a release version, such as one
+holding `/` or whitespace, before it reaches the cache path or key.
 
 ## Notes
 
