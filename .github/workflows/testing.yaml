@@ -1080,6 +1080,127 @@ jobs:
           # Validated failure scenario
           echo "Validated failure scenario: invalid path_prefix ✅"
 
+      # mvn-version reaches a tool-cache path and a cache key, so one
+      # that walks out of the tool cache must stop the action in its
+      # first step. JDK 23 is not on the runner image: had the action
+      # got as far as Setup Java, JAVA_HOME would have changed.
+      - name: "Record JAVA_HOME before the invalid mvn-version"
+        id: java-before
+        shell: bash
+        run: echo "java_home=${JAVA_HOME:-}" >> "$GITHUB_OUTPUT"
+
+      - name: "Test failure: Invalid mvn-version"
+        uses: $/
+        id: bad-mvn-version
+        continue-on-error: true
+        with:
+          java-version: '23'
+          mvn-version: '3.9/../x'
+          path_prefix: 'tests/fixtures/multi-subproject'
+          run-jacoco: 'false'
+          artifact-upload: 'false'
+
+      - name: "Check the action stopped in its first step"
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.bad-mvn-version.outcome }}
+          JAVA_HOME_BEFORE: ${{ steps.java-before.outputs.java_home }}
+        run: |
+          # Check the action stopped in its first step
+          status=0
+          if [ "${OUTCOME}" != 'failure' ]; then
+            echo "::error::Invalid mvn-version did not fail: '${OUTCOME}'"
+            status=1
+          fi
+          if [ "${JAVA_HOME:-}" != "${JAVA_HOME_BEFORE}" ]; then
+            echo "::error::Setup Java ran; the version was not refused first"
+            status=1
+          fi
+          if [ -e "${RUNNER_TOOL_CACHE}/maven/x" ]; then
+            echo "::error::Maven was installed outside its version directory"
+            status=1
+          fi
+          if [ "${status}" = 0 ]; then
+            echo "Validated failure scenario: invalid mvn-version ✅"
+          fi
+          exit "${status}"
+
+  # The action's own save and restore of the Maven distribution, on a
+  # version no other job uses and the runner does not ship, so the
+  # action alone writes its cache entry. On a cold cache this job
+  # installs it through Setup Maven and the action saves it; the next
+  # job restores that entry on a clean runner and must not download.
+  test-maven-cache-save:
+    name: "Test Maven Cache Save"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    env:
+      CACHE_TEST_MAVEN: "3.9.9"
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: "Checkout maven-build-action repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Mark the job start"
+        shell: bash
+        run: bash tests/maven-dist-cache.sh mark
+
+      - name: "Build with an unwarmed Maven version"
+        uses: $/
+        with:
+          mvn-version: ${{ env.CACHE_TEST_MAVEN }}
+          path_prefix: "tests/fixtures/multi-subproject"
+          run-jacoco: "false"
+          artifact-upload: "false"
+
+      - name: "Check the installed Maven distribution"
+        shell: bash
+        run: bash tests/maven-dist-cache.sh check-installed
+
+  test-maven-cache-restore:
+    name: "Test Maven Cache Restore"
+    needs: test-maven-cache-save
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    env:
+      CACHE_TEST_MAVEN: "3.9.9"
+    steps:
+      # yamllint disable-line rule:line-length
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: "Checkout maven-build-action repository"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Mark the job start"
+        shell: bash
+        run: bash tests/maven-dist-cache.sh mark
+
+      - name: "Build with the cached Maven version"
+        uses: $/
+        with:
+          mvn-version: ${{ env.CACHE_TEST_MAVEN }}
+          path_prefix: "tests/fixtures/multi-subproject"
+          run-jacoco: "false"
+          artifact-upload: "false"
+
+      - name: "Check Maven was restored, not downloaded"
+        shell: bash
+        run: bash tests/maven-dist-cache.sh check-restored
+
   # The Maven releases and Java versions the Java/Maven estate tests
   # against, published by java-workflows for every repository in it.
   versions:
